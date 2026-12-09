@@ -1,0 +1,98 @@
+# ZamGrid & Mineral Intel
+
+An end-to-end **Data Engineering** and **Domain-Embedded AI** mini-project exploring Zambia's energy and mining sector dynamics using World Bank / HDX indicators (`1966`–`2025`), a DuckDB star schema, scenario forecasting, and a FastAPI query service with a browser UI.
+
+Built as a practical software engineering and data/AI portfolio project alongside [john-chola.github.io](https://john-chola.github.io).
+
+---
+
+## Domain Context
+
+Zambia's economy combines heavy reliance on ores and metals exports with a power sector historically anchored in hydroelectric generation. This project structures historical sector indicators so engineers, analysts, and students can inspect long-term trends, test `baseline` vs. `drought_stress` projections, and run safe read-only SQL queries against local analytical tables.
+
+---
+
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+    A["energy-and-mining_zmb.csv\n(1,452 rows, 41 indicators)"] --> B["load_warehouse.py\n(Validation + Domain Classification)"]
+    B --> C[("zambia_warehouse.duckdb\ndim_indicators | dim_time\nfact_sector_metrics")]
+    C --> D["forecast_trend.py\n(Baseline & Drought Stress)"]
+    D --> E[("fact_forecasts\n(36 scenario rows)")]
+    C --> F["api_server.py\n(FastAPI + Read-Only SQL Guardrails)"]
+    E --> F
+    F --> G["templates/index.html\n(Browser UI at /)"]
+    F --> H["/docs & /ask\n(API & NL-to-SQL Endpoint)"]
+```
+
+---
+
+## Repository Structure
+
+```text
+zambia-energy-project/
+├── .github/workflows/ci.yml
+├── .gitignore
+├── pyproject.toml
+├── energy-and-mining_zmb.csv
+├── inspect_data.py
+├── load_warehouse.py
+├── explore_warehouse.py
+├── forecast_trend.py
+├── api_server.py
+├── zambia_warehouse.duckdb
+├── templates/
+│   └── index.html
+└── tests/
+    └── test_pipeline_and_api.py
+```
+
+---
+
+## Quick Start
+
+### 1. Install Dependencies
+
+```bash
+pip install pandas duckdb numpy fastapi uvicorn pydantic pytest httpx
+```
+
+### 2. Build the Warehouse & Generate Forecasts
+
+```bash
+cd C:\Users\Administrator\Desktop\zambia-energy-project
+python load_warehouse.py
+python forecast_trend.py
+```
+
+### 3. Start the FastAPI Server & Open the Browser UI
+
+```bash
+uvicorn api_server:app --reload
+```
+
+Open **`http://127.0.0.1:8000/`** in your browser for the dashboard UI, or **`http://127.0.0.1:8000/docs`** for interactive endpoint testing.
+
+### 4. Run Automated Tests
+
+```bash
+python -m pytest -v
+```
+
+---
+
+## API Endpoints
+
+* `GET /` — Serves `templates/index.html` (or API metadata if the template file is absent).
+* `GET /health` — Confirms DuckDB connectivity and returns indicator, historical row, and forecast row counts.
+* `GET /forecasts` — Lists projected rows from `fact_forecasts`, with optional `indicator_code` and `scenario` (`baseline` or `drought_stress`) query filters.
+* `POST /ask` — Converts a natural-language question into a validated read-only `SELECT`/`WITH` query (using Gemini when `GEMINI_API_KEY` is configured, with a deterministic rule-based fallback otherwise) and returns matching rows.
+
+---
+
+## Engineering Notes & Lessons Learned
+
+* **Path resolution:** Anchored file paths to `Path(__file__).resolve().parent` so scripts behave consistently regardless of the working directory or VS Code runner.
+* **Database initialization:** DuckDB requires a valid database file when connecting—avoiding pre-created empty/non-DuckDB files prevents `_duckdb.IOException` errors.
+* **Same-origin browser requests:** Always open the UI via `http://127.0.0.1:8000/` rather than `file://` so relative `fetch()` calls (`/health`, `/forecasts`, `/ask`) resolve against the FastAPI server.

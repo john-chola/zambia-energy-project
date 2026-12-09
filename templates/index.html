@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZamGrid &amp; Mineral Intel</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      max-width: 960px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      background: #f5f7fa;
+      color: #1a2430;
+    }
+    h1 { margin-bottom: 0.25rem; }
+    .subtitle { color: #526071; margin-top: 0; }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 1rem;
+      margin: 1.5rem 0;
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid #d9e2ec;
+      border-radius: 8px;
+      padding: 1rem;
+    }
+    .label { font-size: 0.78rem; color: #526071; text-transform: uppercase; }
+    .value { font-size: 1.5rem; font-weight: bold; margin-top: 0.25rem; }
+    .panel {
+      background: #ffffff;
+      border: 1px solid #d9e2ec;
+      border-radius: 8px;
+      padding: 1.25rem;
+      margin-bottom: 1.5rem;
+    }
+    input[type="text"], select {
+      padding: 0.5rem;
+      border: 1px solid #bcccdc;
+      border-radius: 6px;
+    }
+    input[type="text"] { width: 70%; }
+    button {
+      padding: 0.55rem 1rem;
+      border: none;
+      border-radius: 6px;
+      background: #0f52ba;
+      color: #ffffff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #0b3e8c; }
+    table { width: 100%; border-collapse: collapse; margin-top: 0.75rem; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 0.55rem; border-bottom: 1px solid #e4e7eb; }
+    pre {
+      background: #101820;
+      color: #e6edf3;
+      padding: 0.85rem;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <h1>ZamGrid &amp; Mineral Intel</h1>
+  <p class="subtitle">Zambia Energy &amp; Mining Warehouse, Scenario Forecasts &amp; Query Tool</p>
+
+  <div class="cards">
+    <div class="card"><div class="label">API Status</div><div class="value" id="kpi-status">...</div></div>
+    <div class="card"><div class="label">Indicators</div><div class="value" id="kpi-indicators">...</div></div>
+    <div class="card"><div class="label">Historical Rows</div><div class="value" id="kpi-hist">...</div></div>
+    <div class="card"><div class="label">Forecast Rows</div><div class="value" id="kpi-fc">...</div></div>
+  </div>
+
+  <div class="panel">
+    <h2>Forecast Projections</h2>
+    <label for="scenario-select">Scenario:</label>
+    <select id="scenario-select" onchange="loadForecasts()">
+      <option value="">All Scenarios</option>
+      <option value="baseline">Baseline</option>
+      <option value="drought_stress">Drought Stress</option>
+    </select>
+    <table>
+      <thead>
+        <tr>
+          <th>Indicator</th>
+          <th>Year</th>
+          <th>Scenario</th>
+          <th>Predicted Value</th>
+        </tr>
+      </thead>
+      <tbody id="forecasts-body"></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>Ask About the Data</h2>
+    <form onsubmit="askQuestion(event)">
+      <input
+        id="question-input"
+        type="text"
+        value="How did mineral exports and hydro share look in recent years?"
+      />
+      <button type="submit">Run Query</button>
+    </form>
+    <p><strong>Generated SQL:</strong> <code id="sql-out">-</code></p>
+    <pre id="rows-out">Enter a question and click Run Query.</pre>
+  </div>
+
+  <script>
+    async function loadHealth() {
+      const res = await fetch("/health");
+      const data = await res.json();
+      document.getElementById("kpi-status").textContent = String(data.status).toUpperCase();
+      document.getElementById("kpi-indicators").textContent = data.indicators;
+      document.getElementById("kpi-hist").textContent = data.historical_rows;
+      document.getElementById("kpi-fc").textContent = data.forecast_rows;
+    }
+
+    async function loadForecasts() {
+      const scenario = document.getElementById("scenario-select").value;
+      const url = scenario
+        ? `/forecasts?scenario=${encodeURIComponent(scenario)}`
+        : "/forecasts";
+      const res = await fetch(url);
+      const data = await res.json();
+      const tbody = document.getElementById("forecasts-body");
+      tbody.innerHTML = (data.data || []).map(row => `
+        <tr>
+          <td>${row.indicator_name} (<code>${row.indicator_code}</code>)</td>
+          <td>${row.forecast_year}</td>
+          <td>${row.scenario}</td>
+          <td><strong>${row.predicted_value}</strong></td>
+        </tr>
+      `).join("");
+    }
+
+    async function askQuestion(event) {
+      event.preventDefault();
+      const question = document.getElementById("question-input").value;
+      const res = await fetch("/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question })
+      });
+      const data = await res.json();
+      document.getElementById("sql-out").textContent = data.sql || "N/A";
+      document.getElementById("rows-out").textContent = JSON.stringify(data.rows ?? data, null, 2);
+    }
+
+    loadHealth();
+    loadForecasts();
+  </script>
+</body>
+</html>
