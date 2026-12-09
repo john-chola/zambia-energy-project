@@ -6,9 +6,6 @@ BASE_DIR = Path(__file__).resolve().parent
 CSV_PATH = BASE_DIR / "energy_mining_zmb.csv"
 DB_PATH = BASE_DIR / "zambia_warehouse.duckdb"
 
-CSV_PATH = Path("energy_mining_zmb.csv")
-DB_PATH = Path("zambia_warehouse.duckdb")
-
 REQUIRED_COLUMNS = [
     "Country Name",
     "Country ISO3",
@@ -189,7 +186,10 @@ def main() -> None:
             print(f"  {dom}: {ind_cnt} indicators, {f_cnt} rows")
 
     except Exception:
-        con.execute("ROLLBACK;")
+        try:
+            con.execute("ROLLBACK;")
+        except duckdb.Error:
+            pass  # no open transaction (e.g. the error happened after COMMIT); keep the original error
         raise
     finally:
         con.close()

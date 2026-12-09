@@ -1,0 +1,495 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 33690ff..0a419ca 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -21,7 +21,7 @@ jobs:
+       - name: Install dependencies
+         run: |
+           python -m pip install --upgrade pip
+-          pip install pandas duckdb numpy fastapi uvicorn pydantic pytest httpx
++          pip install -r requirements.txt
+ 
+       - name: Build warehouse and forecasts
+         run: |
+diff --git a/README.md b/README.md
+index 90dd19c..6153e44 100644
+--- a/README.md
++++ b/README.md
+@@ -16,7 +16,7 @@ Zambia's economy combines heavy reliance on ores and metals exports with a power
+ 
+ ```mermaid
+ flowchart LR
+-    A["energy-and-mining_zmb.csv\n(1,452 rows, 41 indicators)"] --> B["load_warehouse.py\n(Validation + Domain Classification)"]
++    A["energy_mining_zmb.csv\n(1,452 rows, 41 indicators)"] --> B["load_warehouse.py\n(Validation + Domain Classification)"]
+     B --> C[("zambia_warehouse.duckdb\ndim_indicators | dim_time\nfact_sector_metrics")]
+     C --> D["forecast_trend.py\n(Baseline & Drought Stress)"]
+     D --> E[("fact_forecasts\n(36 scenario rows)")]
+@@ -34,8 +34,8 @@ flowchart LR
+ zambia-energy-project/
+ ├── .github/workflows/ci.yml
+ ├── .gitignore
+-├── pyproject.toml
+-├── energy-and-mining_zmb.csv
++├── requirements.txt
++├── energy_mining_zmb.csv
+ ├── inspect_data.py
+ ├── load_warehouse.py
+ ├── explore_warehouse.py
+@@ -55,13 +55,13 @@ zambia-energy-project/
+ ### 1. Install Dependencies
+ 
+ ```bash
+-pip install pandas duckdb numpy fastapi uvicorn pydantic pytest httpx
++pip install -r requirements.txt
+ ```
+ 
+ ### 2. Build the Warehouse & Generate Forecasts
+ 
+ ```bash
+-cd C:\Users\Administrator\Desktop\zambia-energy-project
++cd zambia-energy-project
+ python load_warehouse.py
+ python forecast_trend.py
+ ```
+@@ -95,4 +95,13 @@ python -m pytest -v
+ 
+ * **Path resolution:** Anchored file paths to `Path(__file__).resolve().parent` so scripts behave consistently regardless of the working directory or VS Code runner.
+ * **Database initialization:** DuckDB requires a valid database file when connecting—avoiding pre-created empty/non-DuckDB files prevents `_duckdb.IOException` errors.
+-* **Same-origin browser requests:** Always open the UI via `http://127.0.0.1:8000/` rather than `file://` so relative `fetch()` calls (`/health`, `/forecasts`, `/ask`) resolve against the FastAPI server.
+\ No newline at end of file
++* **Same-origin browser requests:** Always open the UI via `http://127.0.0.1:8000/` rather than `file://` so relative `fetch()` calls (`/health`, `/forecasts`, `/ask`) resolve against the FastAPI server.
++* **Query safety:** `/ask` runs through a read-only DuckDB connection with `enable_external_access=False`, so even a plain `SELECT` cannot read local files (`read_csv`, `read_text`) or the network. The regex guard in `run_safe_select` is only a first filter; the connection settings are the real protection.
++* **Tests are self-contained:** the test fixture builds a temporary warehouse, so tests never depend on the committed `.duckdb` file and never call Gemini.
++
++---
++
++## Known Limitations
++
++* Data is annual, national-level World Bank/HDX indicators (several series end in 2021), so this is an exploratory prototype rather than an operational planning tool.
++* Forecasts use a damped linear trend with no uncertainty bands or backtesting, and the drought shock (-12 points for hydro share) is an assumed value, not one derived from hydrology data.
+diff --git a/api_server.py b/api_server.py
+index 37e7659..8ab1f09 100644
+--- a/api_server.py
++++ b/api_server.py
+@@ -9,12 +9,20 @@ from pydantic import BaseModel
+ 
+ from fastapi.responses import FileResponse
+ 
+-
+-
+ BASE_DIR = Path(__file__).resolve().parent
+ DB_PATH = BASE_DIR / "zambia_warehouse.duckdb"
+ TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
+ 
++MAX_ROWS = 1000
++
++# Defence in depth: this blocklist is only a friendly first filter.
++# The real protection is the read-only connection with external access disabled.
++BLOCKED_KEYWORDS = re.compile(
++    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|COPY|EXPORT|IMPORT"
++    r"|INSTALL|LOAD|PRAGMA|SET|CALL|TRUNCATE)\b",
++    flags=re.IGNORECASE,
++)
++
+ app = FastAPI(
+     title="ZamGrid & Mineral Intel API",
+     description="Analytical & forecasting API for Zambia energy and mining indicators.",
+@@ -29,24 +37,44 @@ class QuestionRequest(BaseModel):
+ def get_readonly_connection() -> duckdb.DuckDBPyConnection:
+     if not DB_PATH.exists():
+         raise HTTPException(status_code=500, detail="Warehouse database not found.")
+-    return duckdb.connect(str(DB_PATH), read_only=True)
++    # read_only: nothing can be written.
++    # enable_external_access=False: SQL cannot read local files (read_csv, read_text, glob...)
++    # or reach the network, even through a plain SELECT.
++    return duckdb.connect(
++        str(DB_PATH),
++        read_only=True,
++        config={"enable_external_access": False},
++    )
++
++
++def strip_literals_and_comments(sql: str) -> str:
++    """Remove string literals and comments so keyword checks only see real SQL."""
++    no_strings = re.sub(r"'(?:[^']|'')*'", "''", sql)
++    no_block = re.sub(r"/\*.*?\*/", " ", no_strings, flags=re.DOTALL)
++    return re.sub(r"--[^\n]*", " ", no_block)
+ 
+ 
+ def run_safe_select(sql: str) -> list[dict]:
+-    """Allow only single read-only SELECT/WITH queries against the warehouse."""
+-    cleaned = sql.strip().rstrip(";")
+-    if not re.match(r"^(SELECT|WITH)\b", cleaned, flags=re.IGNORECASE):
++    """Allow only a single read-only SELECT/WITH query against the warehouse."""
++    cleaned = sql.strip().rstrip(";").strip()
++    checkable = strip_literals_and_comments(cleaned)
++
++    if not re.match(r"^\s*(SELECT|WITH)\b", checkable, flags=re.IGNORECASE):
+         raise HTTPException(status_code=400, detail="Only SELECT or WITH queries are permitted.")
+-    forbidden = r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|COPY|PRAGMA|TRUNCATE)\b"
+-    if re.search(forbidden, cleaned, flags=re.IGNORECASE):
++    if ";" in checkable:
++        raise HTTPException(status_code=400, detail="Only a single statement is permitted.")
++    if BLOCKED_KEYWORDS.search(checkable):
+         raise HTTPException(status_code=400, detail="Write or administrative SQL is forbidden.")
+ 
+     con = get_readonly_connection()
+     try:
+         cur = con.execute(cleaned)
+         cols = [desc[0] for desc in cur.description]
+-        rows = cur.fetchall()
++        rows = cur.fetchmany(MAX_ROWS)
+         return [dict(zip(cols, row)) for row in rows]
++    except duckdb.Error as exc:
++        # Bad SQL (e.g. written by the LLM) is a client-side problem, not a server crash.
++        raise HTTPException(status_code=400, detail=f"Query could not be executed: {exc}")
+     finally:
+         con.close()
+ 
+@@ -97,7 +125,25 @@ Return ONLY a single valid DuckDB SELECT query (no markdown fences, no commentar
+         """
+         return sql, "rule_based_forecasts"
+ 
+-    if "hydro" in q_lower:
++    wants_hydro = "hydro" in q_lower
++    wants_mining = any(w in q_lower for w in ("mineral", "metal", "export", "mining"))
++
++    if wants_hydro and wants_mining:
++        # Pivot (long -> wide): one row per year, one column per indicator.
++        sql = """
++            SELECT
++                f.year,
++                MAX(CASE WHEN f.indicator_code = 'EG.ELC.HYRO.ZS' THEN f.value END) AS hydro_share_pct,
++                MAX(CASE WHEN f.indicator_code = 'TX.VAL.MMTL.ZS.UN' THEN f.value END) AS ores_metals_exports_pct
++            FROM fact_sector_metrics f
++            WHERE f.indicator_code IN ('EG.ELC.HYRO.ZS', 'TX.VAL.MMTL.ZS.UN')
++            GROUP BY f.year
++            ORDER BY f.year DESC
++            LIMIT 10;
++        """
++        return sql, "rule_based_hydro_and_mining"
++
++    if wants_hydro:
+         sql = """
+             SELECT f.year, f.value AS hydro_share_pct
+             FROM fact_sector_metrics f
+@@ -107,7 +153,7 @@ Return ONLY a single valid DuckDB SELECT query (no markdown fences, no commentar
+         """
+         return sql, "rule_based_hydro"
+ 
+-    if "mineral" in q_lower or "metal" in q_lower or "export" in q_lower or "mining" in q_lower:
++    if wants_mining:
+         sql = """
+             SELECT f.year, f.value AS ores_metals_exports_pct
+             FROM fact_sector_metrics f
+@@ -129,6 +175,7 @@ Return ONLY a single valid DuckDB SELECT query (no markdown fences, no commentar
+     """
+     return sql, "rule_based_overview"
+ 
++
+ @app.get("/")
+ def serve_ui():
+     if TEMPLATE_PATH.exists():
+@@ -139,6 +186,7 @@ def serve_ui():
+         "endpoints": ["/health", "/forecasts", "/ask"],
+     }
+ 
++
+ @app.get("/health")
+ def health_check() -> dict:
+     con = get_readonly_connection()
+diff --git a/forecast_trend.py b/forecast_trend.py
+index 09d6dfe..3938552 100644
+--- a/forecast_trend.py
++++ b/forecast_trend.py
+@@ -124,7 +124,10 @@ def main() -> None:
+         print(preview.to_string(index=False))
+ 
+     except Exception:
+-        con.execute("ROLLBACK;")
++        try:
++            con.execute("ROLLBACK;")
++        except duckdb.Error:
++            pass  # no open transaction (e.g. the error happened after COMMIT); keep the original error
+         raise
+     finally:
+         con.close()
+diff --git a/inspect_data.py b/inspect_data.py
+index 2a2403e..138a268 100644
+--- a/inspect_data.py
++++ b/inspect_data.py
+@@ -1,6 +1,10 @@
++from pathlib import Path
++
+ import pandas as pd
+ 
+-df = pd.read_csv("C:/Users/Administrator/Desktop/zambia-energy-project/energy_mining_zmb.csv", sep=',')
++CSV_PATH = Path(__file__).resolve().parent / "energy_mining_zmb.csv"
++
++df = pd.read_csv(CSV_PATH)
+ 
+ print("--- First 3 rows ---")
+ print(df.head(3))
+diff --git a/load_warehouse.py b/load_warehouse.py
+index 0a8de83..7075296 100644
+--- a/load_warehouse.py
++++ b/load_warehouse.py
+@@ -6,9 +6,6 @@ BASE_DIR = Path(__file__).resolve().parent
+ CSV_PATH = BASE_DIR / "energy_mining_zmb.csv"
+ DB_PATH = BASE_DIR / "zambia_warehouse.duckdb"
+ 
+-CSV_PATH = Path("energy_mining_zmb.csv")
+-DB_PATH = Path("zambia_warehouse.duckdb")
+-
+ REQUIRED_COLUMNS = [
+     "Country Name",
+     "Country ISO3",
+@@ -189,7 +186,10 @@ def main() -> None:
+             print(f"  {dom}: {ind_cnt} indicators, {f_cnt} rows")
+ 
+     except Exception:
+-        con.execute("ROLLBACK;")
++        try:
++            con.execute("ROLLBACK;")
++        except duckdb.Error:
++            pass  # no open transaction (e.g. the error happened after COMMIT); keep the original error
+         raise
+     finally:
+         con.close()
+diff --git a/requirements.txt b/requirements.txt
+new file mode 100644
+index 0000000..8bd9de9
+--- /dev/null
++++ b/requirements.txt
+@@ -0,0 +1,8 @@
++pandas>=2.2
++numpy>=1.26
++duckdb>=1.1
++fastapi>=0.115
++uvicorn>=0.30
++pydantic>=2.7
++httpx>=0.27
++pytest>=8.0
+diff --git a/tests/test_pipeline_and_api.py b/tests/test_pipeline_and_api.py
+index 0278c97..3527f18 100644
+--- a/tests/test_pipeline_and_api.py
++++ b/tests/test_pipeline_and_api.py
+@@ -1,106 +1,149 @@
+-import importlib
+-from pathlib import Path
+-import duckdb
+ import pandas as pd
+ import pytest
++from fastapi import HTTPException
+ from fastapi.testclient import TestClient
+ 
+-import load_warehouse
+ import api_server
++import forecast_trend
++import load_warehouse
+ 
+ 
+-def load_forecast_module():
+-    for module_name in ("forecast_trend", "forecast_trends"):
+-        try:
+-            return importlib.import_module(module_name)
+-        except ModuleNotFoundError:
+-            continue
+-    raise ModuleNotFoundError("Could not find forecast_trend.py or forecast_trends.py")
++# ---------------------------------------------------------------- fixtures
++@pytest.fixture(scope="module")
++def client(tmp_path_factory):
++    """Build a throwaway warehouse in a temp folder so tests never depend on
++    (or modify) the committed zambia_warehouse.duckdb file."""
++    db_path = tmp_path_factory.mktemp("warehouse") / "test.duckdb"
++    mp = pytest.MonkeyPatch()
++    mp.setattr(load_warehouse, "DB_PATH", db_path)
++    mp.setattr(forecast_trend, "DB_PATH", db_path)
++    mp.setattr(api_server, "DB_PATH", db_path)
++    mp.delenv("GEMINI_API_KEY", raising=False)  # tests must never call the network
+ 
++    load_warehouse.main()
++    forecast_trend.main()
+ 
+-def test_validate_dataframe_accepts_valid_data():
+-    sample = pd.DataFrame(
++    yield TestClient(api_server.app)
++    mp.undo()
++
++
++def make_frame(years, values, code="EG.ELC.HYRO.ZS"):
++    n = len(years)
++    return pd.DataFrame(
+         {
+-            "Country Name": ["Zambia", "Zambia"],
+-            "Country ISO3": ["ZMB", "ZMB"],
+-            "Year": [2020, 2021],
+-            "Indicator Name": [
+-                "Electricity production from hydroelectric sources (% of total)",
+-                "Electricity production from hydroelectric sources (% of total)",
+-            ],
+-            "Indicator Code": ["EG.ELC.HYRO.ZS", "EG.ELC.HYRO.ZS"],
+-            "Value": [84.5, 81.2],
++            "Country Name": ["Zambia"] * n,
++            "Country ISO3": ["ZMB"] * n,
++            "Year": years,
++            "Indicator Name": ["Hydro share"] * n,
++            "Indicator Code": [code] * n,
++            "Value": values,
+         }
+     )
+-    cleaned = load_warehouse.validate_dataframe(sample)
++
++
++# ------------------------------------------------------------- validation
++def test_validate_dataframe_accepts_valid_data():
++    cleaned = load_warehouse.validate_dataframe(make_frame([2020, 2021], [84.5, 81.2]))
+     assert len(cleaned) == 2
+     assert cleaned["Year"].dtype.kind in ("i", "u")
+     assert cleaned["Value"].dtype.kind == "f"
+ 
+ 
+ def test_validate_dataframe_rejects_duplicate_keys():
+-    dupes = pd.DataFrame(
+-        {
+-            "Country Name": ["Zambia", "Zambia"],
+-            "Country ISO3": ["ZMB", "ZMB"],
+-            "Year": [2020, 2020],
+-            "Indicator Name": ["Hydro share", "Hydro share"],
+-            "Indicator Code": ["EG.ELC.HYRO.ZS", "EG.ELC.HYRO.ZS"],
+-            "Value": [84.5, 85.0],
+-        }
+-    )
+     with pytest.raises(ValueError, match="duplicate"):
+-        load_warehouse.validate_dataframe(dupes)
++        load_warehouse.validate_dataframe(make_frame([2020, 2020], [84.5, 85.0]))
++
++
++def test_validate_dataframe_rejects_missing_columns():
++    with pytest.raises(ValueError, match="Missing required columns"):
++        load_warehouse.validate_dataframe(pd.DataFrame({"Year": [2020]}))
+ 
+ 
++def test_classify_indicator_domains():
++    assert load_warehouse.classify_indicator("EG.ELC.ACCS.ZS", "Access to electricity (% of population)") == (
++        "grid_access",
++        "percentage",
++    )
++
++
++# --------------------------------------------------------------- forecasts
+ def test_fit_and_project_generates_scenarios():
+-    forecast_mod = load_forecast_module()
+     hist = pd.DataFrame(
+         {
+             "year": list(range(2015, 2025)),
+             "value": [90.0, 89.0, 88.5, 87.0, 86.0, 85.5, 84.0, 82.0, 80.0, 78.5],
+         }
+     )
+-    out = forecast_mod.fit_and_project(hist, "EG.ELC.HYRO.ZS")
+-    assert not out.empty
+-    assert set(out["scenario"].unique()).issubset({"baseline", "drought_stress"})
+-    assert (out["predicted_value"] >= 0).all()
+-    assert (out["predicted_value"] <= 100).all()
++    out = forecast_trend.fit_and_project(hist, "EG.ELC.HYRO.ZS")
++    assert set(out["scenario"]) == {"baseline", "drought_stress"}
++    assert out["predicted_value"].between(0, 100).all()
++
++
++def test_drought_stress_is_below_baseline_for_hydro():
++    hist = pd.DataFrame({"year": list(range(2000, 2025)), "value": [80.0] * 25})
++    out = forecast_trend.fit_and_project(hist, "EG.ELC.HYRO.ZS")
++    pivot = out.pivot(index="forecast_year", columns="scenario", values="predicted_value")
++    assert (pivot["drought_stress"] < pivot["baseline"]).all()
++
++
++# --------------------------------------------------------------------- API
++def test_health_endpoint(client):
++    body = client.get("/health").json()
++    assert body["status"] == "ok"
++    assert body["historical_rows"] > 0
++    assert body["forecast_rows"] == 36
++
++
++def test_forecasts_filter_and_validation(client):
++    res = client.get("/forecasts", params={"scenario": "baseline"})
++    assert res.status_code == 200
++    assert {r["scenario"] for r in res.json()["data"]} == {"baseline"}
++    assert client.get("/forecasts", params={"scenario": "nonsense"}).status_code == 422
++
++
++def test_ask_hydro_and_mining_returns_both_series(client):
++    res = client.post("/ask", json={"question": "How did mineral exports and hydro share look?"})
++    assert res.status_code == 200
++    body = res.json()
++    assert body["engine"] == "rule_based_hydro_and_mining"
++    assert {"hydro_share_pct", "ores_metals_exports_pct"} <= set(body["rows"][0])
++
+ 
++def test_ask_rejects_empty_question(client):
++    assert client.post("/ask", json={"question": "   "}).status_code == 400
+ 
+-def test_warehouse_and_api_endpoints():
+-    db_path = Path(api_server.DB_PATH)
+-    if not db_path.exists():
+-        pytest.skip("zambia_warehouse.duckdb not built yet; run load_warehouse.py first.")
+ 
+-    con = duckdb.connect(str(db_path), read_only=True)
+-    try:
+-        tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+-    finally:
+-        con.close()
++# ---------------------------------------------------------- SQL guardrails
++@pytest.mark.parametrize(
++    "sql",
++    [
++        "DROP TABLE fact_sector_metrics",
++        "SELECT 1; DROP TABLE fact_sector_metrics",
++        "DELETE FROM fact_sector_metrics",
++        "COPY fact_sector_metrics TO 'x.csv'",
++    ],
++)
++def test_run_safe_select_blocks_write_sql(client, sql):
++    with pytest.raises(HTTPException) as exc:
++        api_server.run_safe_select(sql)
++    assert exc.value.status_code == 400
+ 
+-    assert {"dim_indicators", "dim_time", "fact_sector_metrics"}.issubset(tables)
+ 
+-    client = TestClient(api_server.app)
++def test_run_safe_select_blocks_local_file_reads(client):
++    """SELECT-only queries could still read files via read_csv/read_text."""
++    with pytest.raises(HTTPException) as exc:
++        api_server.run_safe_select("SELECT * FROM read_text('/etc/hostname')")
++    assert exc.value.status_code == 400
+ 
+-    health_res = client.get("/health")
+-    assert health_res.status_code == 200
+-    health_data = health_res.json()
+-    assert health_data["status"] == "ok"
+-    assert health_data["historical_rows"] > 0
+ 
+-    ask_res = client.post(
+-        "/ask",
+-        json={"question": "Show hydro share in recent years"},
++def test_keywords_inside_string_literals_are_allowed(client):
++    rows = api_server.run_safe_select(
++        "SELECT indicator_name FROM dim_indicators WHERE indicator_name LIKE '%create%' LIMIT 1"
+     )
+-    assert ask_res.status_code == 200
+-    ask_data = ask_res.json()
+-    assert "SELECT" in ask_data["sql"].upper()
+-    assert ask_data["row_count"] >= 0
++    assert isinstance(rows, list)
+ 
+ 
+-def test_ask_blocks_write_sql():
+-    client = TestClient(api_server.app)
+-    # Force a dangerous SQL string through run_safe_select directly
+-    with pytest.raises(Exception):
+-        api_server.run_safe_select("DROP TABLE fact_sector_metrics")
+\ No newline at end of file
++def test_invalid_sql_returns_400_not_500(client):
++    with pytest.raises(HTTPException) as exc:
++        api_server.run_safe_select("SELECT * FROM table_that_does_not_exist")
++    assert exc.value.status_code == 400

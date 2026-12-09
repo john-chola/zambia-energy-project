@@ -9,11 +9,19 @@ from pydantic import BaseModel
 
 from fastapi.responses import FileResponse
 
-
-
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "zambia_warehouse.duckdb"
 TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
+
+MAX_ROWS = 1000
+
+# Defence in depth: this blocklist is only a friendly first filter.
+# The real protection is the read-only connection with external access disabled.
+BLOCKED_KEYWORDS = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|COPY|EXPORT|IMPORT"
+    r"|INSTALL|LOAD|PRAGMA|SET|CALL|TRUNCATE)\b",
+    flags=re.IGNORECASE,
+)
 
 app = FastAPI(
     title="ZamGrid & Mineral Intel API",
@@ -29,24 +37,44 @@ class QuestionRequest(BaseModel):
 def get_readonly_connection() -> duckdb.DuckDBPyConnection:
     if not DB_PATH.exists():
         raise HTTPException(status_code=500, detail="Warehouse database not found.")
-    return duckdb.connect(str(DB_PATH), read_only=True)
+    # read_only: nothing can be written.
+    # enable_external_access=False: SQL cannot read local files (read_csv, read_text, glob...)
+    # or reach the network, even through a plain SELECT.
+    return duckdb.connect(
+        str(DB_PATH),
+        read_only=True,
+        config={"enable_external_access": False},
+    )
+
+
+def strip_literals_and_comments(sql: str) -> str:
+    """Remove string literals and comments so keyword checks only see real SQL."""
+    no_strings = re.sub(r"'(?:[^']|'')*'", "''", sql)
+    no_block = re.sub(r"/\*.*?\*/", " ", no_strings, flags=re.DOTALL)
+    return re.sub(r"--[^\n]*", " ", no_block)
 
 
 def run_safe_select(sql: str) -> list[dict]:
-    """Allow only single read-only SELECT/WITH queries against the warehouse."""
-    cleaned = sql.strip().rstrip(";")
-    if not re.match(r"^(SELECT|WITH)\b", cleaned, flags=re.IGNORECASE):
+    """Allow only a single read-only SELECT/WITH query against the warehouse."""
+    cleaned = sql.strip().rstrip(";").strip()
+    checkable = strip_literals_and_comments(cleaned)
+
+    if not re.match(r"^\s*(SELECT|WITH)\b", checkable, flags=re.IGNORECASE):
         raise HTTPException(status_code=400, detail="Only SELECT or WITH queries are permitted.")
-    forbidden = r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|COPY|PRAGMA|TRUNCATE)\b"
-    if re.search(forbidden, cleaned, flags=re.IGNORECASE):
+    if ";" in checkable:
+        raise HTTPException(status_code=400, detail="Only a single statement is permitted.")
+    if BLOCKED_KEYWORDS.search(checkable):
         raise HTTPException(status_code=400, detail="Write or administrative SQL is forbidden.")
 
     con = get_readonly_connection()
     try:
         cur = con.execute(cleaned)
         cols = [desc[0] for desc in cur.description]
-        rows = cur.fetchall()
+        rows = cur.fetchmany(MAX_ROWS)
         return [dict(zip(cols, row)) for row in rows]
+    except duckdb.Error as exc:
+        # Bad SQL (e.g. written by the LLM) is a client-side problem, not a server crash.
+        raise HTTPException(status_code=400, detail=f"Query could not be executed: {exc}")
     finally:
         con.close()
 
@@ -97,7 +125,25 @@ Return ONLY a single valid DuckDB SELECT query (no markdown fences, no commentar
         """
         return sql, "rule_based_forecasts"
 
-    if "hydro" in q_lower:
+    wants_hydro = "hydro" in q_lower
+    wants_mining = any(w in q_lower for w in ("mineral", "metal", "export", "mining"))
+
+    if wants_hydro and wants_mining:
+        # Pivot (long -> wide): one row per year, one column per indicator.
+        sql = """
+            SELECT
+                f.year,
+                MAX(CASE WHEN f.indicator_code = 'EG.ELC.HYRO.ZS' THEN f.value END) AS hydro_share_pct,
+                MAX(CASE WHEN f.indicator_code = 'TX.VAL.MMTL.ZS.UN' THEN f.value END) AS ores_metals_exports_pct
+            FROM fact_sector_metrics f
+            WHERE f.indicator_code IN ('EG.ELC.HYRO.ZS', 'TX.VAL.MMTL.ZS.UN')
+            GROUP BY f.year
+            ORDER BY f.year DESC
+            LIMIT 10;
+        """
+        return sql, "rule_based_hydro_and_mining"
+
+    if wants_hydro:
         sql = """
             SELECT f.year, f.value AS hydro_share_pct
             FROM fact_sector_metrics f
@@ -107,7 +153,7 @@ Return ONLY a single valid DuckDB SELECT query (no markdown fences, no commentar
         """
         return sql, "rule_based_hydro"
 
-    if "mineral" in q_lower or "metal" in q_lower or "export" in q_lower or "mining" in q_lower:
+    if wants_mining:
         sql = """
             SELECT f.year, f.value AS ores_metals_exports_pct
             FROM fact_sector_metrics f
@@ -129,6 +175,7 @@ Return ONLY a single valid DuckDB SELECT query (no markdown fences, no commentar
     """
     return sql, "rule_based_overview"
 
+
 @app.get("/")
 def serve_ui():
     if TEMPLATE_PATH.exists():
@@ -138,6 +185,7 @@ def serve_ui():
         "docs_url": "/docs",
         "endpoints": ["/health", "/forecasts", "/ask"],
     }
+
 
 @app.get("/health")
 def health_check() -> dict:

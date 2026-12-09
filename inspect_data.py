@@ -1,6 +1,10 @@
+from pathlib import Path
+
 import pandas as pd
 
-df = pd.read_csv("C:/Users/Administrator/Desktop/zambia-energy-project/energy_mining_zmb.csv", sep=',')
+CSV_PATH = Path(__file__).resolve().parent / "energy_mining_zmb.csv"
+
+df = pd.read_csv(CSV_PATH)
 
 print("--- First 3 rows ---")
 print(df.head(3))

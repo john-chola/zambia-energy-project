@@ -124,7 +124,10 @@ def main() -> None:
         print(preview.to_string(index=False))
 
     except Exception:
-        con.execute("ROLLBACK;")
+        try:
+            con.execute("ROLLBACK;")
+        except duckdb.Error:
+            pass  # no open transaction (e.g. the error happened after COMMIT); keep the original error
         raise
     finally:
         con.close()

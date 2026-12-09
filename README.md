@@ -16,7 +16,7 @@ Zambia's economy combines heavy reliance on ores and metals exports with a power
 
 ```mermaid
 flowchart LR
-    A["energy-and-mining_zmb.csv\n(1,452 rows, 41 indicators)"] --> B["load_warehouse.py\n(Validation + Domain Classification)"]
+    A["energy_mining_zmb.csv\n(1,452 rows, 41 indicators)"] --> B["load_warehouse.py\n(Validation + Domain Classification)"]
     B --> C[("zambia_warehouse.duckdb\ndim_indicators | dim_time\nfact_sector_metrics")]
     C --> D["forecast_trend.py\n(Baseline & Drought Stress)"]
     D --> E[("fact_forecasts\n(36 scenario rows)")]
@@ -34,8 +34,8 @@ flowchart LR
 zambia-energy-project/
 ├── .github/workflows/ci.yml
 ├── .gitignore
-├── pyproject.toml
-├── energy-and-mining_zmb.csv
+├── requirements.txt
+├── energy_mining_zmb.csv
 ├── inspect_data.py
 ├── load_warehouse.py
 ├── explore_warehouse.py
@@ -55,13 +55,13 @@ zambia-energy-project/
 ### 1. Install Dependencies
 
 ```bash
-pip install pandas duckdb numpy fastapi uvicorn pydantic pytest httpx
+pip install -r requirements.txt
 ```
 
 ### 2. Build the Warehouse & Generate Forecasts
 
 ```bash
-cd C:\Users\Administrator\Desktop\zambia-energy-project
+cd zambia-energy-project
 python load_warehouse.py
 python forecast_trend.py
 ```
@@ -96,3 +96,12 @@ python -m pytest -v
 * **Path resolution:** Anchored file paths to `Path(__file__).resolve().parent` so scripts behave consistently regardless of the working directory or VS Code runner.
 * **Database initialization:** DuckDB requires a valid database file when connecting—avoiding pre-created empty/non-DuckDB files prevents `_duckdb.IOException` errors.
 * **Same-origin browser requests:** Always open the UI via `http://127.0.0.1:8000/` rather than `file://` so relative `fetch()` calls (`/health`, `/forecasts`, `/ask`) resolve against the FastAPI server.
+* **Query safety:** `/ask` runs through a read-only DuckDB connection with `enable_external_access=False`, so even a plain `SELECT` cannot read local files (`read_csv`, `read_text`) or the network. The regex guard in `run_safe_select` is only a first filter; the connection settings are the real protection.
+* **Tests are self-contained:** the test fixture builds a temporary warehouse, so tests never depend on the committed `.duckdb` file and never call Gemini.
+
+---
+
+## Known Limitations
+
+* Data is annual, national-level World Bank/HDX indicators (several series end in 2021), so this is an exploratory prototype rather than an operational planning tool.
+* Forecasts use a damped linear trend with no uncertainty bands or backtesting, and the drought shock (-12 points for hydro share) is an assumed value, not one derived from hydrology data.
