@@ -30,3 +30,6 @@ jobs:
 
       - name: Run pytest
         run: python -m pytest -v
+
+      - name: Run JavaScript chart tests
+        run: node --test tests/charts.test.js

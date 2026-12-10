@@ -8,10 +8,12 @@ from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "zambia_warehouse.duckdb"
 TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
+STATIC_DIR = BASE_DIR / "static"
 
 MAX_ROWS = 1000
 
@@ -28,6 +30,9 @@ app = FastAPI(
     description="Analytical & forecasting API for Zambia energy and mining indicators.",
     version="0.1.0",
 )
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 class QuestionRequest(BaseModel):
@@ -94,7 +99,7 @@ You are a SQL generator for a DuckDB database with these tables:
 1. dim_indicators(indicator_code, indicator_name, sector_domain, unit_type)
 2. dim_time(year, decade, era)
 3. fact_sector_metrics(indicator_code, year, value)
-4. fact_forecasts(indicator_code, forecast_year, scenario, predicted_value, model_name)
+4. fact_forecasts(indicator_code, forecast_year, scenario, predicted_value, lower_bound, upper_bound, model_name)
 
 Return ONLY a single valid DuckDB SELECT query (no markdown fences, no commentary) answering:
 "{question}"
@@ -183,7 +188,7 @@ def serve_ui():
     return {
         "service": "ZamGrid & Mineral Intel API",
         "docs_url": "/docs",
-        "endpoints": ["/health", "/forecasts", "/ask"],
+        "endpoints": ["/health", "/forecasts", "/chart-data", "/ask"],
     }
 
 
@@ -231,6 +236,8 @@ def list_forecasts(
             f.forecast_year,
             f.scenario,
             f.predicted_value,
+            f.lower_bound,
+            f.upper_bound,
             f.model_name
         FROM fact_forecasts f
         JOIN dim_indicators d ON f.indicator_code = d.indicator_code
@@ -244,6 +251,77 @@ def list_forecasts(
         cols = [desc[0] for desc in cur.description]
         rows = [dict(zip(cols, row)) for row in cur.fetchall()]
         return {"count": len(rows), "data": rows}
+    finally:
+        con.close()
+
+
+def _forecast_points(rows: list[tuple]) -> list[dict]:
+    """Turn (year, value, lower, upper) tuples into JSON-friendly dictionaries."""
+    return [{"year": y, "value": v, "lower": lo, "upper": hi} for (y, v, lo, hi) in rows]
+
+
+@app.get("/chart-data")
+def chart_data() -> dict:
+    """Everything the dashboard needs to draw one chart per forecasted indicator."""
+    con = get_readonly_connection()
+    try:
+        indicators = con.execute(
+            """
+            SELECT DISTINCT d.indicator_code, d.indicator_name, d.unit_type
+            FROM fact_forecasts f
+            JOIN dim_indicators d ON d.indicator_code = f.indicator_code
+            ORDER BY d.indicator_code;
+            """
+        ).fetchall()
+
+        result = []
+        for code, name, unit_type in indicators:
+            history = con.execute(
+                "SELECT year, value FROM fact_sector_metrics "
+                "WHERE indicator_code = ? AND year >= 2000 ORDER BY year;",
+                [code],
+            ).fetchall()
+
+            forecasts = {}
+            for scenario in ("baseline", "drought_stress"):
+                rows = con.execute(
+                    "SELECT forecast_year, predicted_value, lower_bound, upper_bound "
+                    "FROM fact_forecasts WHERE indicator_code = ? AND scenario = ? "
+                    "ORDER BY forecast_year;",
+                    [code, scenario],
+                ).fetchall()
+                forecasts[scenario] = _forecast_points(rows)
+
+            chosen = con.execute(
+                "SELECT model_name, mae FROM fact_model_backtest "
+                "WHERE indicator_code = ? AND is_chosen;",
+                [code],
+            ).fetchone()
+            shock = con.execute(
+                "SELECT shock_points, method FROM fact_scenario_assumptions "
+                "WHERE indicator_code = ? AND scenario = 'drought_stress';",
+                [code],
+            ).fetchone()
+
+            result.append(
+                {
+                    "indicator_code": code,
+                    "indicator_name": name,
+                    "unit_type": unit_type,
+                    "history": [{"year": y, "value": v} for (y, v) in history],
+                    "forecasts": forecasts,
+                    "model_name": chosen[0] if chosen else None,
+                    "backtest_mae": chosen[1] if chosen else None,
+                    "stress_shock_points": shock[0] if shock else None,
+                    "stress_method": shock[1] if shock else None,
+                }
+            )
+        return {"indicators": result}
+    except duckdb.Error as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Chart data unavailable. Run load_warehouse.py and forecast_trend.py first. ({exc})",
+        )
     finally:
         con.close()
 

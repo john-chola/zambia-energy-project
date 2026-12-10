@@ -54,6 +54,21 @@
     button:hover { background: #0b3e8c; }
     table { width: 100%; border-collapse: collapse; margin-top: 0.75rem; font-size: 0.9rem; }
     th, td { text-align: left; padding: 0.55rem; border-bottom: 1px solid #e4e7eb; }
+    .note { color: #526071; font-size: 0.9rem; margin-top: 0; }
+    .charts {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 1rem;
+    }
+    .chart-card {
+      border: 1px solid #e4e7eb;
+      border-radius: 8px;
+      padding: 0.75rem;
+    }
+    .chart-card h3 { font-size: 0.95rem; margin: 0 0 0.5rem; }
+    .chart-card svg { width: 100%; height: auto; display: block; }
+    .chart-caption { color: #526071; font-size: 0.8rem; margin: 0.5rem 0 0; }
+    @media (max-width: 520px) { .charts { grid-template-columns: 1fr; } }
     pre {
       background: #101820;
       color: #e6edf3;
@@ -76,6 +91,15 @@
   </div>
 
   <div class="panel">
+    <h2>Trends &amp; Forecasts</h2>
+    <p class="note">
+      Solid line = observed data. Dashed = forecast from the model that backtested best for that indicator.
+      Shaded band = the range past forecast errors suggest is likely (80%). Hover over a point for exact values.
+    </p>
+    <div id="charts" class="charts">Loading charts...</div>
+  </div>
+
+  <div class="panel">
     <h2>Forecast Projections</h2>
     <label for="scenario-select">Scenario:</label>
     <select id="scenario-select" onchange="loadForecasts()">
@@ -90,6 +114,8 @@
           <th>Year</th>
           <th>Scenario</th>
           <th>Predicted Value</th>
+          <th>Likely range (80%)</th>
+          <th>Model</th>
         </tr>
       </thead>
       <tbody id="forecasts-body"></tbody>
@@ -110,7 +136,40 @@
     <pre id="rows-out">Enter a question and click Run Query.</pre>
   </div>
 
+  <script src="/static/charts.js"></script>
   <script>
+    async function loadCharts() {
+      const container = document.getElementById("charts");
+      try {
+        const res = await fetch("/chart-data");
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.detail || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        container.textContent = "";
+        for (const indicator of data.indicators) {
+          const card = document.createElement("div");
+          card.className = "chart-card";
+
+          const title = document.createElement("h3");
+          title.textContent = indicator.indicator_name;       // textContent: safe for any text
+
+          const holder = document.createElement("div");
+          holder.innerHTML = renderChartSvg(indicator);       // SVG text is escaped inside charts.js
+
+          const caption = document.createElement("p");
+          caption.className = "chart-caption";
+          caption.textContent = describeIndicator(indicator);
+
+          card.append(title, holder, caption);
+          container.appendChild(card);
+        }
+      } catch (err) {
+        container.textContent = "Could not load charts: " + err.message;
+      }
+    }
+
     async function loadHealth() {
       const res = await fetch("/health");
       const data = await res.json();
@@ -134,6 +193,8 @@
           <td>${row.forecast_year}</td>
           <td>${row.scenario}</td>
           <td><strong>${row.predicted_value}</strong></td>
+          <td>${row.lower_bound == null ? "n/a" : row.lower_bound + " to " + row.upper_bound}</td>
+          <td><code>${row.model_name}</code></td>
         </tr>
       `).join("");
     }
@@ -152,6 +213,7 @@
     }
 
     loadHealth();
+    loadCharts();
     loadForecasts();
   </script>
 </body>

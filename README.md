@@ -86,6 +86,7 @@ python -m pytest -v
 
 * `GET /` — Serves `templates/index.html` (or API metadata if the template file is absent).
 * `GET /health` — Confirms DuckDB connectivity and returns indicator, historical row, and forecast row counts.
+* `GET /chart-data` — One package per indicator (history, both scenarios with likely ranges, chosen model, backtest error, stress shock) used to draw the dashboard charts.
 * `GET /forecasts` — Lists projected rows from `fact_forecasts`, with optional `indicator_code` and `scenario` (`baseline` or `drought_stress`) query filters.
 * `POST /ask` — Converts a natural-language question into a validated read-only `SELECT`/`WITH` query (using Gemini when `GEMINI_API_KEY` is configured, with a deterministic rule-based fallback otherwise) and returns matching rows.
 
@@ -101,7 +102,15 @@ python -m pytest -v
 
 ---
 
+## Dashboard charts
+
+`static/charts.js` draws the charts as plain SVG with no external libraries (so it works offline). `renderChartSvg()` is a pure function (data in, SVG text out), which is why it can be unit tested in Node: `node --test tests/charts.test.js`.
+
+## Forecasting method
+
+`backtest_forecast.py` tests several simple models on the past (train up to year T, predict T+1...T+6, compare with reality). `forecast_trend.py` then uses the model with the lowest error for each indicator and builds an 80% likely range from that model's historical errors. The `drought_stress` scenario subtracts a shock measured from the data (average of the two worst one-year falls in hydro share since 2000). Results are stored in `fact_forecasts`, `fact_model_backtest` and `fact_scenario_assumptions`.
+
 ## Known Limitations
 
 * Data is annual, national-level World Bank/HDX indicators (several series end in 2021), so this is an exploratory prototype rather than an operational planning tool.
-* Forecasts use a damped linear trend with no uncertainty bands or backtesting, and the drought shock (-12 points for hydro share) is an assumed value, not one derived from hydrology data.
+* Likely ranges come from past errors on a short series (about 25 points) and are approximate. The drought-stress shock is measured from the series' own worst one-year drops (hydro share only), not from rainfall or lake-level data, and 2024 is already a drought-hit year in the baseline.
