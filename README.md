@@ -102,6 +102,20 @@ python -m pytest -v
 
 ---
 
+## Live data refresh
+
+`update_data.py` downloads the latest figures for every indicator in the CSV from the World Bank Indicators API (no API key needed) and merges them in: new years are added, revised values are updated, nothing is ever deleted.
+
+```bash
+python update_data.py --dry-run     # show what would change, write nothing
+python update_data.py               # update energy_mining_zmb.csv
+python load_warehouse.py && python forecast_trend.py   # rebuild from the new CSV
+```
+
+Safety rules: the merged data must pass the same validation as the warehouse loader; the CSV is replaced atomically (a crash cannot leave a half-written file); if too many indicators fail (over 25%) nothing is written; a refresh that finds nothing new leaves the file byte-for-byte identical.
+
+A scheduled GitHub Action (`.github/workflows/data-update.yml`) runs this monthly, rebuilds the warehouse, runs all tests, and opens a **pull request** only if the data changed. The PR body lists new and revised values so a human reviews them before they reach `main`. It needs the repository setting *Settings -> Actions -> General -> "Allow GitHub Actions to create and approve pull requests"* turned on. Forecast years always start the year after each indicator's latest observation, so new data moves the forecasts forward automatically.
+
 ## Dashboard charts
 
 `static/charts.js` draws the charts as plain SVG with no external libraries (so it works offline). `renderChartSvg()` is a pure function (data in, SVG text out), which is why it can be unit tested in Node: `node --test tests/charts.test.js`.

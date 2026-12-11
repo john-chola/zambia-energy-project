@@ -1,0 +1,66 @@
+name: Refresh World Bank data
+
+on:
+  schedule:
+    - cron: "0 6 1 * *"   # 06:00 UTC on the 1st of every month
+  workflow_dispatch:       # lets you run it by hand from the Actions tab
+
+permissions:
+  contents: write          # push the data-update branch
+  pull-requests: write     # open the pull request
+
+concurrency:
+  group: data-update
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download latest World Bank data
+        run: python update_data.py --summary-file data_update_report.md
+
+      - name: Rebuild warehouse and forecasts
+        run: |
+          python load_warehouse.py
+          python forecast_trend.py
+
+      - name: Run tests (a bad data refresh stops here and never becomes a PR)
+        run: |
+          python -m pytest -q
+          node --test tests/charts.test.js
+
+      - name: Open a pull request if the data changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet -- energy_mining_zmb.csv; then
+            echo "No data changes this month."
+            exit 0
+          fi
+          BRANCH="data-update-$(date -u +%Y-%m-%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add energy_mining_zmb.csv
+          git commit -m "Refresh World Bank data ($(date -u +%Y-%m-%d))"
+          git push origin "$BRANCH"
+          gh pr create \
+            --base "${GITHUB_REF_NAME}" \
+            --head "$BRANCH" \
+            --title "Data refresh $(date -u +%Y-%m-%d)" \
+            --body-file data_update_report.md

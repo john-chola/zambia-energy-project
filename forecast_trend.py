@@ -18,7 +18,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "zambia_warehouse.duckdb"
 
 TARGET_CODES = bt.TARGET_CODES
-HORIZON_YEARS = [2025, 2026, 2027, 2028, 2029, 2030]
+HORIZON_STEPS = range(1, bt.MAX_HORIZON + 1)  # forecast 1..6 years after the latest observed year
 
 DEFAULT_MODEL = "trend_all_damp0.5"  # used only if a series is too short to backtest
 INTERVAL_COVERAGE = 0.8  # the band should contain the truth about 80% of the time
@@ -82,8 +82,8 @@ def project(
         return float(np.clip(v, 0.0, 100.0)) if is_percentage else v
 
     rows = []
-    for yr in HORIZON_YEARS:
-        steps = max(1, yr - last_year)
+    for steps in HORIZON_STEPS:
+        yr = last_year + steps
         baseline = clip(model(x, y, steps))
 
         if widths:
@@ -230,7 +230,11 @@ def main() -> None:
         preview = con.execute("""
             SELECT f.indicator_code, f.forecast_year, f.predicted_value, f.lower_bound, f.upper_bound
             FROM fact_forecasts f
-            WHERE f.scenario = 'baseline' AND f.forecast_year IN (2026, 2030)
+            WHERE f.scenario = 'baseline'
+              AND f.forecast_year IN (
+                  SELECT MIN(forecast_year) FROM fact_forecasts
+                  UNION SELECT MAX(forecast_year) FROM fact_forecasts
+              )
             ORDER BY f.indicator_code, f.forecast_year;
         """).df()
         print(preview.to_string(index=False))
